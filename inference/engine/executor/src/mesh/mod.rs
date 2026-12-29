@@ -23,7 +23,7 @@ pub use sharded::{
     plan_sharded_state_with_method_and_allocations, plan_sharded_state_with_method_and_chain,
     resolve_readout_vocab, shard_model_definition,
     sharded_mesh_unsupported_feature, sharded_mesh_unsupported_output_form_for, ConditioningOverlay, CopyEnginePrefillSchedule,
-    LayerRouterCapture, MeshStepOutput, MeshStepTiming, MeshVerifyOutput, PipelinedPrefillFault,
+    LayerRouterCapture, MeshLaunchEpoch, MeshStepOutput, MeshStepTiming, MeshVerifyOutput, PipelinedPrefillFault,
     RankReadoutVocab, RankRouterCapture, RouterForceMask, RouterProbeConfig, ShardedDrafterRuntime,
     ShardedMeshExecutor, ShardedRank, ShardedRankInit, ShardedVisionRuntime,
     MAX_RETAINED_ROW_CLASSES,

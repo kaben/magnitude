@@ -1282,6 +1282,17 @@ impl ExpertBank {
         self.lines.clone()
     }
 
+    /// The covering tier's reads ([`crate::ExpertCover`]).
+    pub(crate) fn cover(&self) -> crate::ExpertCover {
+        self.watcher.shared().cover()
+    }
+
+    /// The residency regime the bank serves in
+    /// (`watcher::Shared::regime_epoch`).
+    pub(crate) fn regime_epoch(&self) -> u64 {
+        self.watcher.shared().regime_epoch()
+    }
+
     /// The slots each layer commits now.
     pub fn slots(&self) -> u64 {
         self.commitment().slots.load(Ordering::Acquire)
@@ -1390,7 +1401,7 @@ impl ExpertBank {
                         last_resize: tier.last_resize,
                     }
                 }),
-            cover: self.watcher.shared().cover(),
+            cover: self.cover(),
             // The tables are the served bank's (`ServedBank::residency`).
             tables: Vec::new(),
             last_resize: *self.last_resize.lock().expect("the experts' last resize"),

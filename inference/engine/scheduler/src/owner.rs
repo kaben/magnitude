@@ -2123,14 +2123,6 @@ fn snapshot(generation: &Generation, status: Status) -> RequestSnapshot {
 
 type Fatal = (Option<BTreeMap<RequestId, Member>>, RequestError);
 
-fn head_timed_launch(phase: HeadPhase, proposals_empty: bool) -> Option<TimedLaunch> {
-    match phase {
-        HeadPhase::Priming { .. } => None,
-        HeadPhase::Generation if proposals_empty => Some(TimedLaunch::Entry),
-        HeadPhase::Generation => Some(TimedLaunch::Draft),
-    }
-}
-
 impl<F: ProgramFamily> Service<F> {
     fn time(&mut self, now: u64) -> Result<(), RequestError> {
         if now < self.now {
@@ -5140,7 +5132,7 @@ impl<F: ProgramFamily> Service<F> {
                 phase, proposals, ..
             } = operation
             {
-                if let Some(launch) = head_timed_launch(*phase, proposals.is_empty()) {
+                if let Some(launch) = TimedLaunch::of_head(*phase, !proposals.is_empty()) {
                     generation.timed(launch, item.launch_duration(), sequences, rows);
                 }
             }
@@ -6386,17 +6378,17 @@ mod pending_retention_tests {
     }
 
     #[test]
-    fn head_timed_launch_excludes_priming_phase() {
+    fn only_generation_head_launches_are_timed() {
         assert_eq!(
-            head_timed_launch(HeadPhase::Priming { draft_from: 3804 }, true),
+            TimedLaunch::of_head(HeadPhase::Priming { draft_from: 3804 }, false),
             None
         );
         assert_eq!(
-            head_timed_launch(HeadPhase::Generation, true),
+            TimedLaunch::of_head(HeadPhase::Generation, false),
             Some(TimedLaunch::Entry)
         );
         assert_eq!(
-            head_timed_launch(HeadPhase::Generation, false),
+            TimedLaunch::of_head(HeadPhase::Generation, true),
             Some(TimedLaunch::Draft)
         );
     }

@@ -637,7 +637,7 @@ impl ElasticBank for ServedBank {
     }
 
     fn regime_epoch(&self) -> u64 {
-        self.bank.watcher.shared().regime_epoch()
+        self.bank.regime_epoch()
     }
 
     fn structural_regime_epoch(&self) -> u64 {
@@ -772,7 +772,7 @@ impl ElasticBank for ServedBank {
     }
 
     fn cover(&self) -> crate::ExpertCover {
-        self.bank.watcher.shared().cover()
+        self.bank.cover()
     }
 
     fn wait_covered(&self) -> Result<(), DomainError> {

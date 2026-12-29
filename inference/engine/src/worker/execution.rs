@@ -6,12 +6,12 @@ use crate::execution::{LoadPricing, load_measures};
 use crate::census::AllocationCensus;
 use magnitude_executor::{
     ConditioningOverlay, ExpertCover, FeatureReader, FeatureRef, FeatureRows, FeatureSpan,
-    Operation, ProgramFamily, RequestId, ResourceDomainId, ResourceKind, Sampling, SelectSpec,
+    LaunchDuration, MeshLaunchEpoch, Operation, ProgramFamily, RequestId, ResourceDomainId, ResourceKind, Sampling, SelectSpec,
     ShardedMeshExecutor, TokenId,
 };
 use magnitude_generation::{
     FinishReason, FrontGrant, Generation, Method, MethodCheckpoint, MethodChoice, MethodEffects,
-    OutputToken, PrefixReuse, RoundStart, StartedRound,
+    OutputToken, PrefixReuse, RoundStart, StartedRound, TimedLaunch,
 };
 use magnitude_scheduler::{
     owner::{AdmissionError, Owner, Ran, Status},
@@ -558,8 +558,16 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
             .ok_or_else(|| "sharded drafter operation requires active head sequence".to_owned())?;
         let mut pressure_reclaims = 0usize;
         let (next_head_seq, outcome) = loop {
+            let launch = TimedStep::begin(executor);
             match executor.step_drafter(cur_head_seq, &op) {
-                Ok(ok) => break ok,
+                Ok(ok) => {
+                    if let Operation::Head { tokens, phase, proposals, .. } = &op {
+                        if let Some(head) = TimedLaunch::of_head(*phase, !proposals.is_empty()) {
+                            generation.timed(head, launch.finish(executor), 1, tokens.len());
+                        }
+                    }
+                    break ok;
+                }
                 Err((Some(seq_back), err)) => {
                     if !executor.is_quarantined()
                         && is_sharded_state_pressure_error(&err)
@@ -607,6 +615,23 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
         *head_seq_slot = Some(next_head_seq);
     }
     Ok(())
+}
+
+/// One synchronous executor step being timed for the drafter's width.
+struct TimedStep {
+    epoch: MeshLaunchEpoch,
+    started: Instant,
+}
+
+impl TimedStep {
+    fn begin(executor: &impl ShardedExecutorOps) -> Self {
+        Self { epoch: executor.launch_epoch(), started: Instant::now() }
+    }
+
+    fn finish(self, executor: &impl ShardedExecutorOps) -> Option<LaunchDuration> {
+        let took = self.started.elapsed();
+        self.epoch.timed(&executor.launch_epoch(), took)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -979,9 +1004,12 @@ fn retain_sharded_checkpoint(
     Ok(evicted)
 }
 
-/// Release physical sequence state and signal request retirement to the
-/// worker session (idempotent if already retired).
+/// Release physical sequence state, log what the request's drafter did, and
+/// signal request retirement to the worker session (idempotent if already
+/// retired).
 fn retire_request(
+    id: RequestId,
+    generation: &Generation,
     seq: &mut Option<MeshSequenceState>,
     head_seq: &mut Option<magnitude_state::SequenceState>,
     retirement: &mut Option<magnitude_scheduler::publication::Retirement>,
@@ -989,6 +1017,7 @@ fn retire_request(
     drop(head_seq.take());
     drop(seq.take());
     if let Some(retirement) = retirement.take() {
+        generation.log_draft_summary(id, false);
         retirement.retire();
     }
 }
@@ -1344,6 +1373,8 @@ pub(crate) fn select_token_from_spec_owned(
 /// [`ShardedMeshExecutor`] and thin test wrappers simulating executor faults.
 pub(crate) trait ShardedExecutorOps {
     fn is_quarantined(&self) -> bool;
+    /// The epoch a step begun or finished now is timed across.
+    fn launch_epoch(&self) -> MeshLaunchEpoch;
     fn hidden(&self) -> u64;
     fn supports_vision(&self) -> bool;
     fn encode_vision(
@@ -1448,6 +1479,10 @@ pub(crate) trait ShardedExecutorOps {
 }
 
 impl ShardedExecutorOps for ShardedMeshExecutor {
+    fn launch_epoch(&self) -> MeshLaunchEpoch {
+        ShardedMeshExecutor::launch_epoch(self)
+    }
+
     fn is_quarantined(&self) -> bool {
         ShardedMeshExecutor::is_quarantined(self)
     }
@@ -1873,7 +1908,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 match req.output.flush(&mut req.sender) {
                     FlushOutcome::Closed => {
                         self.retain_request_checkpoint(&req, CachePoint::Terminal);
-                        retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                        retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
                         continue;
                     }
                     FlushOutcome::Full | FlushOutcome::Drained => {}
@@ -1886,7 +1921,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     req.generation.method_identity().to_owned(),
                     timings,
                 );
-                retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
                 continue;
             }
             self.active.push_back(req);
@@ -1917,11 +1952,11 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         self.measurement_room_claim = None;
         if let Some(mut req) = failed_req {
             req.sender.fail(req_err.clone());
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
         }
         while let Some(mut req) = self.active.pop_front() {
             req.sender.fail(req_err.clone());
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
         }
         self.prefix_cache.evict_all();
         // Drop the sharded executor handle AFTER every active sequence state
@@ -1946,7 +1981,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             return Err(self.quarantine_unload(Some(req), err));
         }
         req.sender.fail(classify_sharded_request_error(err));
-        retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+        retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
         if self.active.is_empty() && self.prefix_cache.len() == 0 {
             if let Some(executor) = self.executor.as_mut() {
                 executor.reclaim_state_pools();
@@ -1967,7 +2002,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         prefix_cache: &mut PrefixCache<MeshCheckpoint>,
         active: &VecDeque<Box<ShardedRequest>>,
         req_id: RequestId,
-        started: StartedRound,
+        mut started: StartedRound,
         seq: MeshSequenceState,
         tokens_i32: &[i32],
         row_coords: &[[i32; 3]],
@@ -1986,6 +2021,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
             loop {
+                let launch = TimedStep::begin(executor);
                 match executor.step_verify_with_conditioning(
                     cur_seq,
                     tokens_i32,
@@ -1998,7 +2034,10 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     capture_features,
                     launch_work,
                 ) {
-                    Ok(ok) => break Ok(ok),
+                    Ok(ok) => {
+                        started.timed(TimedLaunch::Target, launch.finish(executor), 1, tokens_i32.len());
+                        break Ok(ok);
+                    }
                     Err((seq_back, err)) => {
                         if !executor.is_quarantined()
                             && is_sharded_state_pressure_error(&err)
@@ -2099,7 +2138,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         prefix_cache: &mut PrefixCache<MeshCheckpoint>,
         active: &VecDeque<Box<ShardedRequest>>,
         req_id: RequestId,
-        started: StartedRound,
+        mut started: StartedRound,
         seq: MeshSequenceState,
         tokens_i32: &[i32],
         row_coords: &[[i32; 3]],
@@ -2114,6 +2153,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
             loop {
+                let launch = TimedStep::begin(executor);
                 match executor.step_tokens_with_work_recoverable(
                     cur_seq,
                     tokens_i32,
@@ -2122,7 +2162,10 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     needs_logits,
                     launch_work,
                 ) {
-                    Ok(ok) => break Ok(ok),
+                    Ok(ok) => {
+                        started.timed(TimedLaunch::Target, launch.finish(executor), 1, tokens_i32.len());
+                        break Ok(ok);
+                    }
                     Err((seq_back, err)) => {
                         if !executor.is_quarantined()
                             && is_sharded_state_pressure_error(&err)
@@ -2190,7 +2233,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     ) -> Result<Reread, UnloadCause> {
         let Some(executor) = self.executor.as_mut() else {
             req.sender.fail(RequestError::WorkerClosed);
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
             return Err(UnloadCause::Shutdown);
         };
         if !effects.operations.is_empty() {
@@ -2271,7 +2314,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         let flush_status = req.output.flush(&mut req.sender);
         if flush_status == FlushOutcome::Closed {
             self.retain_request_checkpoint(&req, CachePoint::Terminal);
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
             if self.has_runnable_request() {
                 self.wakes.completion().complete();
                 return Ok(Reread::Settled);
@@ -2294,7 +2337,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     req.generation.method_identity().to_owned(),
                     ready_timings,
                 );
-                retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
                 if self.active.is_empty() && self.prefix_cache.len() == 0 {
                     if let Some(executor) = self.executor.as_mut() {
                         executor.reclaim_state_pools();
@@ -2504,7 +2547,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                         drop(req.seq.take());
                         match req.output.flush(&mut req.sender) {
                             FlushOutcome::Closed => {
-                                retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                                retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
                             }
                             FlushOutcome::Full => {
                                 let finish = req
@@ -2532,7 +2575,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                                     req.generation.method_identity().to_owned(),
                                     ready_timings,
                                 );
-                                retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                                retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
                             }
                         }
                     }
@@ -2665,7 +2708,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                             if self.active[pos].sender.process_cancelled(wake) {
                                 if let Some(mut removed) = self.active.remove(pos) {
                                     self.retain_request_checkpoint(&removed, CachePoint::Terminal);
-                                    retire_request(&mut removed.seq, &mut removed.head_seq, &mut removed.retirement);
+                                    retire_request(removed.id, &removed.generation, &mut removed.seq, &mut removed.head_seq, &mut removed.retirement);
                                 }
                             }
                         }
@@ -2687,7 +2730,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 if let Some(pos) = self.active.iter().position(|r| r.id == request) {
                     if let Some(mut req) = self.active.remove(pos) {
                         self.retain_request_checkpoint(&req, CachePoint::Terminal);
-                        retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                        retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
                     }
                 }
             }
@@ -2695,7 +2738,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 self.measurement_room_claim = None;
                 while let Some(mut req) = self.active.pop_front() {
                     req.sender.fail(RequestError::WorkerClosed);
-                    retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                    retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
                 }
                 self.prefix_cache.evict_all();
                 if self.stopped.is_none() {
@@ -2736,7 +2779,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         let mut req = self.active.remove(runnable_pos).expect("runnable request");
         if !req.sender.receiver_open() {
             self.retain_request_checkpoint(&req, CachePoint::Terminal);
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
             if self.has_runnable_request() {
                 self.wakes.completion().complete();
                 return Ok(Reread::Settled);
@@ -2780,7 +2823,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         };
         let Some(executor) = self.executor.as_mut() else {
             req.sender.fail(RequestError::WorkerClosed);
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            retire_request(req.id, &req.generation, &mut req.seq, &mut req.head_seq, &mut req.retirement);
             return Err(UnloadCause::Shutdown);
         };
         let started = match req
@@ -5323,6 +5366,9 @@ mod tests {
         }
 
         impl ShardedExecutorOps for QuarantiningTestExecutor {
+            fn launch_epoch(&self) -> MeshLaunchEpoch {
+                self.inner.launch_epoch()
+            }
             fn is_quarantined(&self) -> bool {
                 self.quarantined || self.inner.is_quarantined()
             }
@@ -5921,6 +5967,9 @@ mod tests {
         }
 
         impl ShardedExecutorOps for StrictDrafterHarness {
+            fn launch_epoch(&self) -> MeshLaunchEpoch {
+                self.inner.launch_epoch()
+            }
             fn is_quarantined(&self) -> bool {
                 self.inner.is_quarantined()
             }
@@ -6138,7 +6187,7 @@ mod tests {
             reasoning_budget: None,
         };
 
-        let cases: [(&str, MethodChoice, Arc<dyn Method>); 2] = [
+        let cases: [(&str, MethodChoice, Arc<dyn Method>); 3] = [
             (
                 "DFlash2",
                 MethodChoice::DFlash { proposals: 3 },
@@ -6157,9 +6206,20 @@ mod tests {
                         .with_deferred_prefill_priming(32),
                 ),
             ),
+            (
+                "adaptive MTP",
+                MethodChoice::Mtp { proposals: 2 },
+                Arc::new(
+                    Mtp::new("test-adaptive-mtp", 2)
+                        .unwrap()
+                        .with_deferred_prefill_priming(32)
+                        .adaptive(),
+                ),
+            ),
         ];
 
         for (label, choice, method) in cases {
+            let load = Arc::clone(&method);
             let active_seqs = Arc::new(AtomicUsize::new(0));
             let inner = fixture.build_executor(false, 256);
             let harness = Box::new(StrictDrafterHarness::new(inner, 32, Arc::clone(&active_seqs)));
@@ -6235,6 +6295,19 @@ mod tests {
                 assert!(
                     owner.active.is_empty(),
                     "{label} req {req_idx}: retired request must leave zero active requests"
+                );
+            }
+            // An adaptive drafter prices its widths by the steps this owner
+            // times: unpriced, every width costs nothing and the widest wins.
+            if load.is_adaptive_draft() {
+                let stats = load.draft_runtime_stats().expect("adaptive drafting reports stats");
+                assert!(
+                    stats.draft_tps.is_some(),
+                    "{label}: no drafting round had both its steps timed: {stats:?}"
+                );
+                assert!(
+                    stats.plain_seconds.is_some(),
+                    "{label}: no plain decode was timed: {stats:?}"
                 );
             }
             let exec = owner.executor.as_ref().expect("executor alive");
@@ -6353,6 +6426,9 @@ mod tests {
         }
 
         impl ShardedExecutorOps for OomOnceExecutor {
+            fn launch_epoch(&self) -> MeshLaunchEpoch {
+                self.inner.launch_epoch()
+            }
             fn is_quarantined(&self) -> bool {
                 self.inner.is_quarantined()
             }
@@ -6643,6 +6719,9 @@ mod tests {
         }
 
         impl ShardedExecutorOps for MultiRoundPressureDrafterHarness {
+            fn launch_epoch(&self) -> MeshLaunchEpoch {
+                self.inner.launch_epoch()
+            }
             fn is_quarantined(&self) -> bool {
                 self.inner.is_quarantined()
             }
@@ -6925,6 +7004,9 @@ mod tests {
         }
 
         impl ShardedExecutorOps for BankPollExecutor {
+            fn launch_epoch(&self) -> MeshLaunchEpoch {
+                self.inner.launch_epoch()
+            }
             fn is_quarantined(&self) -> bool { self.inner.is_quarantined() }
             fn hidden(&self) -> u64 { self.inner.hidden() }
             fn supports_vision(&self) -> bool { false }
@@ -7395,6 +7477,9 @@ mod tests {
         }
 
         impl ShardedExecutorOps for MultiPlaceTestExecutor {
+            fn launch_epoch(&self) -> MeshLaunchEpoch {
+                self.inner.launch_epoch()
+            }
             fn is_quarantined(&self) -> bool { self.inner.is_quarantined() }
             fn hidden(&self) -> u64 { self.inner.hidden() }
             fn supports_vision(&self) -> bool { false }
