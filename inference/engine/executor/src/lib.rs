@@ -72,7 +72,7 @@ pub mod mesh;
 pub use mesh::{
     definition_for_readout_prepare, definition_for_readout_prepare_with_owned,
     resolve_readout_vocab, AxisSlice, ConditioningOverlay, CopyEnginePrefillSchedule,
-    DeviceGroup, LayerRouterCapture, MeshShardPlan, MeshStepOutput, MeshStepTiming,
+    DeviceGroup, LayerRouterCapture, MeshLaunchEpoch, MeshShardPlan, MeshStepOutput, MeshStepTiming,
     MeshVerifyOutput, PipelinedPrefillFault, RankReadoutVocab, RankRouterCapture, RankShardPlan,
     RouterForceMask, RouterProbeConfig, ShardedDrafterRuntime, ShardedMeshExecutor,
     ShardedRankInit, ShardedVisionRuntime,

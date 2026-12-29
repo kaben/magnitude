@@ -624,6 +624,45 @@ pub struct MeshStepOutput {
     pub timing: MeshStepTiming,
 }
 
+/// What a mesh launch's duration is its own across, on every rank: the
+/// graphs recorded and prepared (paid on the host within the duration) and
+/// what a streamed bank holds and its cover reads. The mesh's counterpart of
+/// a single device's `LaunchEpoch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeshLaunchEpoch {
+    ranks: Vec<RankLaunchEpoch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RankLaunchEpoch {
+    recorded: u64,
+    prepared: u64,
+    bank: Option<BankLaunchEpoch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BankLaunchEpoch {
+    regime: u64,
+    slots: u64,
+    host_slots: u64,
+    cover: crate::ExpertCover,
+}
+
+impl MeshLaunchEpoch {
+    /// The duration of a launch submitted at this epoch that took `duration`
+    /// and finished at `finished`; none where the epoch changed, as the
+    /// duration then holds more than the launch.
+    pub fn timed(&self, finished: &Self, duration: std::time::Duration) -> Option<crate::LaunchDuration> {
+        (self == finished).then(|| crate::LaunchDuration {
+            duration,
+            covering: self
+                .ranks
+                .iter()
+                .any(|rank| rank.bank.as_ref().is_some_and(|bank| bank.cover.reading)),
+        })
+    }
+}
+
 /// Output of one sharded multi-GPU speculative verification step (`M = K + 1`),
 /// returning per-row argmax/logits and optional Rank-0 target conditioning features.
 #[derive(Clone, Debug)]
@@ -4179,6 +4218,8 @@ pub struct ShardedRank {
     graphs: BTreeMap<ShardedClassKey, Box<ShardedRowClassGraphs>>,
     /// Monotonic epoch bumped on every `ensure_graphs` touch.
     graph_use_epoch: u64,
+    /// Row-class graphs built and whole decode steps compiled so far.
+    graphs_prepared: u64,
     /// Bounded cap on `graphs.len()`.
     max_retained_row_classes: usize,
     /// Optional `SubmissionMode::Direct` row-class bank set (`A`, plus `B` for
@@ -5969,6 +6010,7 @@ impl ShardedRank {
             recurrent_sharded,
             has_selection,
             graphs: BTreeMap::new(),
+            graphs_prepared: 0,
             graph_use_epoch: 0,
             max_retained_row_classes: MAX_RETAINED_ROW_CLASSES,
             pipelined_banks: None,
@@ -6102,6 +6144,7 @@ impl ShardedRank {
         let mut built = self.build_graphs_with_eviction(key, submission, true, keep)?;
         built.last_used_epoch = epoch;
         self.graphs.insert(key, built);
+        self.graphs_prepared += 1;
         Ok(self.graphs.get_mut(&key).expect("inserted"))
     }
 
@@ -18200,6 +18243,26 @@ impl ShardedMeshExecutor {
             .collect()
     }
 
+    /// The epoch a launch submitted or finished now is timed across.
+    pub fn launch_epoch(&self) -> MeshLaunchEpoch {
+        MeshLaunchEpoch {
+            ranks: self
+                .ranks
+                .iter()
+                .map(|rank| RankLaunchEpoch {
+                    recorded: rank.device.graph_replays().recorded,
+                    prepared: rank.graphs_prepared,
+                    bank: rank.bank.as_ref().map(|bank| BankLaunchEpoch {
+                        regime: bank.regime_epoch(),
+                        slots: bank.slots(),
+                        host_slots: bank.host_slots(),
+                        cover: bank.cover(),
+                    }),
+                })
+                .collect(),
+        }
+    }
+
     /// Per-rank `(recorded, updated)` CUDA graph replay counts so far.
     pub fn rank_graph_replays(&self) -> Vec<(u64, u64)> {
         self.ranks
@@ -19805,6 +19868,7 @@ impl ShardedMeshExecutor {
 
                         match seq.compile_whole_step(g.whole_step_hold.as_ref()) {
                             Ok(Ok(compiled)) => {
+                                rank.graphs_prepared += 1;
                                 g.compiled_whole_step = Some(CachedWholeStep {
                                     key: keys[r_idx].clone(),
                                     compiled: std::sync::Arc::new(compiled),
