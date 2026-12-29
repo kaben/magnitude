@@ -14,7 +14,8 @@ use magnitude_engine::composition::EngineConfiguration;
 use magnitude_engine::error::ResolveError;
 use magnitude_engine::host::HostArtifacts;
 use magnitude_engine::options::{
-    ExecutionManifest, ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection, standard_service_limits,
+    DraftPolicy, ExecutionManifest, ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection,
+    standard_service_limits,
 };
 use magnitude_executor::ExecutionPath;
 use magnitude_executor::platform::ReleaseRate;
@@ -204,6 +205,25 @@ impl ResolvedConfigurations {
     }
 }
 
+/// Experiment only, not for merge: `MAGNITUDE_DRAFT_WIDTH` sets every MTP load's proposal width.
+/// `3` drafts exactly 3 each round; `adaptive:3` lets each round choose, up to 3. Unset is the
+/// product's own policy. An environment variable rather than a [`LoadBounds`] field, since any
+/// bound also detaches assessment and so could change the context a load serves.
+fn experiment_draft_width() -> (Option<u8>, Option<DraftPolicy>) {
+    let Ok(value) = std::env::var("MAGNITUDE_DRAFT_WIDTH") else {
+        return (None, None);
+    };
+    let (width, policy) = match value.strip_prefix("adaptive:") {
+        Some(width) => (width, Some(DraftPolicy::Adaptive)),
+        None => (value.as_str(), None),
+    };
+    let width = width
+        .parse::<u8>()
+        .unwrap_or_else(|_| panic!("MAGNITUDE_DRAFT_WIDTH takes N or adaptive:N, got {value:?}"));
+    tracing::info!(width, adaptive = policy.is_some(), "experiment: MTP draft width override");
+    (Some(width), policy)
+}
+
 /// The engine configuration serving a bundle's material: its components, its declared method
 /// (a separate draft's method is the bundle's, never `Auto`), the standard service limits, on
 /// the serving device, at `served` tokens of context, the profile's (the tier assessment serves
@@ -216,6 +236,12 @@ fn engine_configuration(
     bounds: LoadBounds,
     served: u32,
 ) -> EngineConfiguration {
+    let method = if bounds.plain { ModelMethod::Plain } else { package.method };
+    let (mtp_proposals, draft_policy) = if method == ModelMethod::Mtp {
+        experiment_draft_width()
+    } else {
+        (None, None)
+    };
     EngineConfiguration {
         package: PackageOptions {
             target_shards: package.target_shards,
@@ -226,7 +252,9 @@ fn engine_configuration(
             draft: package.draft.filter(|_| !bounds.plain),
         },
         model: ModelPolicy {
-            method: if bounds.plain { ModelMethod::Plain } else { package.method },
+            method,
+            mtp_proposals,
+            draft_policy,
             weight_bound: bounds.weight_bound,
             ..serving_policy()
         },
