@@ -5307,8 +5307,8 @@ fn slice_planar_3d_mxfp8_and_fp8_grid_all_slice_kinds() {
 /// - Runs a 69-token multi-chunk prefill (`32 + 37`) with multi-flush priming
 ///   (`0 -> 32 -> 68`) + speculative draft at position 68 + verify/commit;
 /// - Verifies `ShardedRowClassGraphs` shares ONE `NativeExecutionArena` across
-///   layers (`arena_bytes < sum_of_plan_workspaces`), bounds retained row
-///   classes `<= MAX_RETAINED_ROW_CLASSES` across many shapes, and leaks zero
+///   layers (`arena_bytes < sum_of_plan_workspaces`), keeps every
+///   verify width's graphs while bounding prefill classes across many shapes, and leaks zero
 ///   KV/slot state after errors (`step_drafter` mismatch, `abort_verify`) and
 ///   sequence release.
 #[test]
@@ -5317,7 +5317,6 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
     use crate::mesh::sharded::{
         default_sharded_limits_for_method, plan_sharded_state_with_method, resolve_readout_vocab,
         shard_model_definition, ShardedDrafterRuntime, ShardedMeshExecutor, ShardedRankInit,
-        MAX_RETAINED_ROW_CLASSES,
     };
     use crate::mesh::DeviceGroup;
     use crate::planning::fixtures::separate_draft_fixture;
@@ -6061,7 +6060,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
     }
 
     // 4. Verify shared workspace arena across the 2 decoder layers (`arena < sum(plan_ws)`),
-    //    bounded row-class retention across > MAX_RETAINED_ROW_CLASSES shapes, and 0 leaked KV bytes.
+    //    bounded row-class retention across many shapes, and 0 leaked KV bytes.
     let (arena_bytes, plan_ws_sum) = mesh
         .row_class_workspace_stats(0, (37, 1))
         .or_else(|| mesh.row_class_workspace_stats(0, (32, 1)))
@@ -6070,17 +6069,38 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
         arena_bytes > 0 && arena_bytes < plan_ws_sum,
         "shared workspace arena ({arena_bytes} B) must be strictly smaller than sum of per-layer workspaces ({plan_ws_sum} B)"
     );
-    for len in [5usize, 7, 9, 11, 13, 15] {
+    // Every verify width keeps its graphs: a second pass over all of them, with
+    // prompt chunks of more shapes than prefill retains between, builds none.
+    let generation_rows: Vec<u64> = (1..=magnitude_kernels::constants::VERIFY_ROWS).collect();
+    let verify_every_width = |mesh: &mut ShardedMeshExecutor| {
+        for &rows in &generation_rows {
+            let seq = mesh.create_sequence().expect("width seq");
+            let toks: Vec<i32> = (1..=rows as i32).collect();
+            let (adv, _) = mesh
+                .step_verify(seq, &toks, None, 1, toks.len() - 1, false, false)
+                .map_err(|(_, e)| e)
+                .expect("width verify");
+            let seq = mesh.abort_verify(adv);
+            mesh.release_sequence(seq).expect("release width seq");
+        }
+    };
+    verify_every_width(&mut mesh);
+    for len in [17usize, 19, 21, 23, 25] {
         let seq = mesh.create_sequence().expect("shape seq");
-        let toks: Vec<i32> = (1..=len as i32).collect();
+        let toks: Vec<i32> = (1..=len as i32).map(|t| t % (vocab as i32 - 1) + 1).collect();
         let (seq, _) = mesh.step_tokens(seq, &toks, false).expect("shape step");
         mesh.release_sequence(seq).expect("release shape seq");
     }
-    for (r, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
-        assert!(
-            count <= MAX_RETAINED_ROW_CLASSES,
-            "rank {r} retained row classes ({count}) must stay <= {MAX_RETAINED_ROW_CLASSES}"
-        );
+    let prepared = mesh.graphs_prepared();
+    verify_every_width(&mut mesh);
+    assert_eq!(mesh.graphs_prepared(), prepared, "a verify width used before must not rebuild its graphs");
+    for r in 0..mesh.retained_row_class_counts().len() {
+        let retained = mesh.retained_rows(r);
+        let (generation, prefill): (Vec<u64>, Vec<u64>) = retained
+            .into_iter()
+            .partition(|&rows| rows <= magnitude_kernels::constants::VERIFY_ROWS);
+        assert_eq!(generation, generation_rows, "rank {r} generation classes");
+        assert_eq!(prefill, [21, 23, 25], "rank {r} keeps the latest prefill classes alone");
     }
     let _ = mesh.reclaim_under_pressure();
     for (r, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
