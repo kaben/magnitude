@@ -2652,8 +2652,8 @@ fn real_gguf_2gpu_interleaved_multi_sequence_isolation() {
     assert_eq!(int2_a_toks, ref2_a_toks, "2-chunk interleaved Seq A tokens diverged");
     assert_eq!(int2_b_toks, ref2_b_toks, "2-chunk interleaved Seq B tokens diverged");
 
-    // 4. Finding #9: Variable prompt lengths > MAX_RETAINED_ROW_CLASSES must
-    //    stay strictly bounded on every rank via LRU eviction while keeping
+    // 4. Finding #9: Row classes retained across variable prompt lengths must
+    //    stay within MAX_RETAINED_ROW_CLASSES on every rank while keeping
     //    exact parity.
     for len in [2usize, 3, 5, 7, 9, 11] {
         let s = exec.create_sequence().unwrap();

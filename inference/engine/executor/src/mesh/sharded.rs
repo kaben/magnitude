@@ -800,6 +800,13 @@ struct ShardedClassKey {
     scored: bool,
 }
 
+impl ShardedClassKey {
+    /// Whether a decode or verify step can take this class.
+    fn generates(self) -> bool {
+        self.rows <= magnitude_kernels::constants::VERIFY_ROWS
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FfnSlotLoc {
     RowClass(ShardedClassKey),
@@ -2997,11 +3004,58 @@ impl ControlSlab {
     }
 }
 
-/// Maximum number of `(rows, segments_bucket)` row-class graph sets retained
-/// per rank simultaneously. Decode (`rows == 1`) is pinned; older prefill
-/// classes are evicted LRU before allocating a new class so VRAM control
-/// buffers and `WholeStepGraphHold` reservations stay strictly bounded.
-pub const MAX_RETAINED_ROW_CLASSES: usize = 4;
+/// Generation row-class graph sets (`rows <= VERIFY_ROWS`) retained per rank:
+/// one per row count a decode or verify step can take, so an adaptive draft
+/// width or a prompt-lookup match never rebuilds graphs a recent round used.
+/// Decode (`rows == 1`) is evicted last.
+const MAX_RETAINED_GENERATION_CLASSES: usize = magnitude_kernels::constants::VERIFY_ROWS as usize;
+
+/// Prefill row-class graph sets (`rows > VERIFY_ROWS`) retained per rank.
+/// Their arenas grow with their rows, so they are bounded apart from the
+/// small generation sets, and neither kind evicts the other to stay in bounds.
+const MAX_RETAINED_PREFILL_CLASSES: usize = 3;
+
+/// Most row-class graph sets retained per rank.
+pub const MAX_RETAINED_ROW_CLASSES: usize = MAX_RETAINED_GENERATION_CLASSES + MAX_RETAINED_PREFILL_CLASSES;
+
+/// Owning private ledger reservation authorizing a row class's whole-step
+/// `DirectGraph` (SELECT + LOGITS variants, including embedded collective /
+/// argmax nodes). An `Option` could not tell a hold not asked for yet from one
+/// that may not be taken: the hold is taken when the first whole step compiles,
+/// so a class that only verifies or prefills in lanes never charges it.
+enum WholeStepHold {
+    /// Not asked for yet: the launches one whole step records.
+    Unclaimed { launches: u64 },
+    Held(seismic::WholeStepGraphHold),
+    /// Whole-step graph recording is NOT authorized: execution falls back to
+    /// direct stream launch without borrowing unrelated device graph budget.
+    Unavailable,
+}
+
+impl WholeStepHold {
+    /// The hold a whole step compiles in, taken on first use; none where the
+    /// class has none, now and from then on.
+    fn claim(&mut self, device: &Device, rank: usize, key: ShardedClassKey) -> Option<&seismic::WholeStepGraphHold> {
+        if let Self::Unclaimed { launches } = *self {
+            *self = match device.hold_whole_step_graph(launches, 2) {
+                Ok(hold) => Self::Held(hold),
+                Err(e) => {
+                    tracing::warn!(
+                        rank,
+                        ?key,
+                        launches,
+                        "hold_whole_step_graph refused ({e}); whole-step decode will fall back to direct"
+                    );
+                    Self::Unavailable
+                }
+            };
+        }
+        match self {
+            Self::Held(hold) => Some(hold),
+            Self::Unclaimed { .. } | Self::Unavailable => None,
+        }
+    }
+}
 
 /// Monotonic identifier assigned to every built [`ShardedRowClassGraphs`]
 /// instance so external per-place `Front` slots in [`ShardedChainPassGroup`]
@@ -3051,12 +3105,7 @@ struct ShardedRowClassGraphs {
     prev_bank_buf: Tensor,
     prev_tape_buf: Tensor,
     next_bank_buf: Tensor,
-    /// Owning private ledger reservation authorizing this row class's whole-step
-    /// `DirectGraph` (SELECT + LOGITS variants, including embedded collective /
-    /// argmax nodes). If `None`, whole-step graph recording is NOT authorized
-    /// and execution falls back to direct stream launch without borrowing
-    /// unrelated device graph budget.
-    whole_step_hold: Option<seismic::WholeStepGraphHold>,
+    whole_step_hold: WholeStepHold,
     /// Cached immutable whole-step replay descriptor for zero-rebuild steady-state
     /// execution (invalidated automatically whenever any dynamic address or
     /// `collect_full_logits` mode changes).
@@ -4220,8 +4269,6 @@ pub struct ShardedRank {
     graph_use_epoch: u64,
     /// Row-class graphs built and whole decode steps compiled so far.
     graphs_prepared: u64,
-    /// Bounded cap on `graphs.len()`.
-    max_retained_row_classes: usize,
     /// Optional `SubmissionMode::Direct` row-class bank set (`A`, plus `B` for
     /// 2-microbatch mode) for Copy-Engine prefill (shares all weights in VRAM;
     /// bypasses `cuda_replays` to avoid sublayer graph eviction stalls).
@@ -6012,7 +6059,6 @@ impl ShardedRank {
             graphs: BTreeMap::new(),
             graphs_prepared: 0,
             graph_use_epoch: 0,
-            max_retained_row_classes: MAX_RETAINED_ROW_CLASSES,
             pipelined_banks: None,
             chain_pass_group: None,
             router_probe_graph_shape: RouterProbeGraphShape::default(),
@@ -6063,17 +6109,20 @@ impl ShardedRank {
     /// pinned. Returns `true` if a class was removed and its isolated `Charges`
     /// dropped back to the device allocator.
     fn evict_one_idle_row_class(&mut self, keep: Option<ShardedClassKey>) -> bool {
+        self.evict_idle_row_class(keep, |_| true)
+    }
+
+    /// [`Self::evict_one_idle_row_class`] among the classes `of` names.
+    fn evict_idle_row_class(
+        &mut self,
+        keep: Option<ShardedClassKey>,
+        of: impl Fn(ShardedClassKey) -> bool,
+    ) -> bool {
         let victim = self
             .graphs
             .iter()
-            .filter(|(&k, _)| Some(k) != keep && k.rows != 1)
-            .min_by_key(|(_, g)| g.last_used_epoch)
-            .or_else(|| {
-                self.graphs
-                    .iter()
-                    .filter(|(&k, _)| Some(k) != keep)
-                    .min_by_key(|(_, g)| g.last_used_epoch)
-            })
+            .filter(|(&k, _)| Some(k) != keep && of(k))
+            .min_by_key(|(k, g)| (k.rows == 1, g.last_used_epoch))
             .map(|(&k, _)| k);
         match victim {
             Some(victim_key) => {
@@ -6084,10 +6133,15 @@ impl ShardedRank {
         }
     }
 
-    fn evict_lru_if_full(&mut self, keep: Option<ShardedClassKey>) {
-        let cap = self.max_retained_row_classes.max(1);
-        while self.graphs.len() >= cap {
-            if !self.evict_one_idle_row_class(keep) {
+    /// Make room for `incoming` among the retained classes of its kind.
+    fn evict_lru_if_full(&mut self, incoming: ShardedClassKey, keep: Option<ShardedClassKey>) {
+        let cap = if incoming.generates() {
+            MAX_RETAINED_GENERATION_CLASSES
+        } else {
+            MAX_RETAINED_PREFILL_CLASSES
+        };
+        while self.graphs.keys().filter(|k| k.generates() == incoming.generates()).count() >= cap {
+            if !self.evict_idle_row_class(keep, |k| k.generates() == incoming.generates()) {
                 break;
             }
         }
@@ -6138,14 +6192,35 @@ impl ShardedRank {
             existing.last_used_epoch = epoch;
             return Ok(self.graphs.get_mut(&key).expect("present"));
         }
-        self.evict_lru_if_full(keep);
+        let started = Instant::now();
+        self.evict_lru_if_full(key, keep);
         let limits = default_sharded_limits_for_method(key.rows.max(1), self.target_method);
         let submission = self.load_plan.target_prefill_submission(key.rows, limits);
         let mut built = self.build_graphs_with_eviction(key, submission, true, keep)?;
         built.last_used_epoch = epoch;
+        let bytes = built.arena_bytes();
         self.graphs.insert(key, built);
-        self.graphs_prepared += 1;
+        self.note_graphs_prepared("row class", key, started, bytes);
         Ok(self.graphs.get_mut(&key).expect("inserted"))
+    }
+
+    /// Count graphs prepared since `started`, holding `bytes` of arenas or
+    /// outputs, and log what they took.
+    fn note_graphs_prepared(&mut self, graphs: &str, key: ShardedClassKey, started: Instant, bytes: u64) {
+        self.graphs_prepared += 1;
+        tracing::debug!(
+            graphs,
+            rank = self.rank,
+            rows = key.rows,
+            segments = key.segments,
+            scored = key.scored,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            bytes,
+            recorded_graph_bytes = self.device.recorded_graph_bytes(),
+            retained = self.graphs.len(),
+            prepared = self.graphs_prepared,
+            "prepared sharded graphs"
+        );
     }
 
     /// Allocate one contiguous per-place control slab (`tokens`, `media_mask`,
@@ -7645,9 +7720,8 @@ impl ShardedRank {
                     .expect("pipelined banks present");
                 banks.invalidate_and_recycle()?;
                 banks.refused_whole_prefill = None;
-                let mut bank_b =
+                let bank_b =
                     self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false, None)?;
-                bank_b.whole_step_hold = None;
                 self.pipelined_banks
                     .as_mut()
                     .expect("pipelined banks present")
@@ -7662,14 +7736,10 @@ impl ShardedRank {
         // Build `SubmissionMode::Graphed` plans so `CachedWholePrefill` can
         // compile the rank's entire prefill pipeline (sublayers + Copy-Engine
         // collectives + argmax) into 1 `CompiledWholeStep` per rank.
-        let mut bank_a =
+        let bank_a =
             self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false, None)?;
-        bank_a.whole_step_hold = None;
         let bank_b = if need_bank_b {
-            let mut b =
-                self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false, None)?;
-            b.whole_step_hold = None;
-            Some(b)
+            Some(self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false, None)?)
         } else {
             None
         };
@@ -12586,22 +12656,10 @@ impl ShardedRank {
         // +1 start_gate, +3 per barrier (copy + BatchMemOp + reduce_add), +1 argmax.
         whole_step_launches += 1 + 3 * barrier_count + 1;
         let whole_step_hold = if has_streamed_bank || submission == SubmissionMode::Direct {
-            None
+            WholeStepHold::Unavailable
         } else {
-                match self.device.hold_whole_step_graph(whole_step_launches, 2) {
-                    Ok(hold) => Some(hold),
-                    Err(e) => {
-                        tracing::warn!(
-                            rank = self.rank,
-                            rows,
-                            segments,
-                            whole_step_launches,
-                            "build_graphs: hold_whole_step_graph refused ({e}); whole-step decode will fall back to direct"
-                        );
-                        None
-                    }
-                }
-            };
+            WholeStepHold::Unclaimed { launches: whole_step_launches }
+        };
 
         Ok(Box::new(ShardedRowClassGraphs {
             instance_id: NEXT_ROW_CLASS_GRAPH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -12940,6 +12998,7 @@ impl ShardedRank {
         {
             return Ok(());
         }
+        let started = Instant::now();
         let (graph_charges, workspace_arena) = {
             let g = self
                 .graphs
@@ -13000,8 +13059,10 @@ impl ShardedRank {
             .graphs
             .get_mut(&class_key)
             .ok_or("ensure_verify_readout called before ensure_graphs")?;
+        let bytes = verify_readout.as_ref().map_or(0, |r| r.plan.output_bytes());
         g.verify_readout = verify_readout;
         g.verify_out_row_buf = Some(out_row_buf);
+        self.note_graphs_prepared("verify readout", class_key, started, bytes);
         Ok(())
     }
 
@@ -18214,7 +18275,7 @@ impl ShardedMeshExecutor {
         for rank in self.ranks.iter_mut() {
             for (&key, g) in &mut rank.graphs {
                 if key.rows == rows {
-                    g.whole_step_hold = None;
+                    g.whole_step_hold = WholeStepHold::Unavailable;
                     if g.compiled_whole_step.take().is_some() {
                         let _ = recycle_row_class_graphs(g);
                     }
@@ -18415,6 +18476,18 @@ impl ShardedMeshExecutor {
             .first()
             .and_then(|r| r.drafter.as_deref())
             .map(ShardedDrafterRuntime::max_entry_rows)
+    }
+
+    /// Graphs each rank has prepared so far.
+    #[cfg(test)]
+    pub(crate) fn graphs_prepared(&self) -> Vec<u64> {
+        self.ranks.iter().map(|r| r.graphs_prepared).collect()
+    }
+
+    /// The row counts of the classes `rank` retains, ascending.
+    #[cfg(test)]
+    pub(crate) fn retained_rows(&self, rank: usize) -> Vec<u64> {
+        self.ranks[rank].graphs.keys().map(|k| k.rows).collect()
     }
 
     #[cfg(test)]
@@ -19866,7 +19939,7 @@ impl ShardedMeshExecutor {
                             None
                         };
 
-                        match seq.compile_whole_step(g.whole_step_hold.as_ref()) {
+                        match seq.compile_whole_step(g.whole_step_hold.claim(&rank.device, r_idx, class_key)) {
                             Ok(Ok(compiled)) => {
                                 rank.graphs_prepared += 1;
                                 g.compiled_whole_step = Some(CachedWholeStep {
@@ -19877,7 +19950,7 @@ impl ShardedMeshExecutor {
                                 });
                             }
                             Ok(Err(uncompiled_seq)) => {
-                                if let Some(hold) = &g.whole_step_hold {
+                                if let WholeStepHold::Held(hold) = &g.whole_step_hold {
                                     let cap = hold.census();
                                     let debited = hold.debited_census();
                                     let budget = rank.device.graph_budget();
