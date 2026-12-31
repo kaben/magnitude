@@ -36,7 +36,7 @@ use crate::decode_pass_plan::{
 };
 use magnitude_cost_model::LaunchPrices;
 use magnitude_executor::{
-    batching::row_class, draft_ladder, LaunchDuration, RequestId, StreamedVerifyPrior, TokenId,
+    batching::row_class, draft_ladder, HeadPhase, LaunchDuration, RequestId, StreamedVerifyPrior, TokenId,
 };
 use std::{
     collections::BTreeMap,
@@ -98,6 +98,18 @@ pub enum TimedLaunch {
     Entry,
     /// The target's launch.
     Target,
+}
+
+impl TimedLaunch {
+    /// Which launch of a round a head launch in `phase` is, proposing or
+    /// not; none of any for prompt priming, which no round repeats.
+    pub fn of_head(phase: HeadPhase, proposes: bool) -> Option<Self> {
+        match phase {
+            HeadPhase::Priming { .. } => None,
+            HeadPhase::Generation if proposes => Some(Self::Draft),
+            HeadPhase::Generation => Some(Self::Entry),
+        }
+    }
 }
 
 /// A round that changes between drafting and not: one that drafts after a
