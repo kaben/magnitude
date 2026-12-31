@@ -3012,26 +3012,27 @@ const MAX_RETAINED_GENERATION_CLASSES: usize = magnitude_kernels::constants::VER
 
 /// Prefill row-class graph sets (`rows > VERIFY_ROWS`) retained per rank.
 /// Their arenas grow with their rows, so they are bounded apart from the
-/// small generation sets.
+/// small generation sets, and neither kind evicts the other to stay in bounds.
 const MAX_RETAINED_PREFILL_CLASSES: usize = 3;
 
 /// Most row-class graph sets retained per rank.
 pub const MAX_RETAINED_ROW_CLASSES: usize = MAX_RETAINED_GENERATION_CLASSES + MAX_RETAINED_PREFILL_CLASSES;
 
-/// A row class's private budget for its whole-step `DirectGraph` (SELECT and
-/// LOGITS variants, embedded collective and argmax nodes included). Taken from
-/// the device when the first whole step compiles, so a class that only
-/// verifies or prefills in lanes never charges it.
-enum WholeStepBudget {
+/// Owning private ledger reservation authorizing a row class's whole-step
+/// `DirectGraph` (SELECT + LOGITS variants, including embedded collective /
+/// argmax nodes). An `Option` could not tell a hold not asked for yet from one
+/// that may not be taken: the hold is taken when the first whole step compiles,
+/// so a class that only verifies or prefills in lanes never charges it.
+enum WholeStepHold {
     /// Not asked for yet: the launches one whole step records.
     Unclaimed { launches: u64 },
     Held(seismic::WholeStepGraphHold),
-    /// No whole step may be recorded: steps launch direct, borrowing no
-    /// unrelated device graph budget.
+    /// Whole-step graph recording is NOT authorized: execution falls back to
+    /// direct stream launch without borrowing unrelated device graph budget.
     Unavailable,
 }
 
-impl WholeStepBudget {
+impl WholeStepHold {
     /// The hold a whole step compiles in, taken on first use; none where the
     /// class has none, now and from then on.
     fn claim(&mut self, device: &Device, rank: usize, key: ShardedClassKey) -> Option<&seismic::WholeStepGraphHold> {
@@ -3043,7 +3044,7 @@ impl WholeStepBudget {
                         rank,
                         ?key,
                         launches,
-                        "whole-step graph budget refused ({e}); whole-step decode falls back to direct"
+                        "hold_whole_step_graph refused ({e}); whole-step decode will fall back to direct"
                     );
                     Self::Unavailable
                 }
@@ -3104,7 +3105,7 @@ struct ShardedRowClassGraphs {
     prev_bank_buf: Tensor,
     prev_tape_buf: Tensor,
     next_bank_buf: Tensor,
-    whole_step_budget: WholeStepBudget,
+    whole_step_hold: WholeStepHold,
     /// Cached immutable whole-step replay descriptor for zero-rebuild steady-state
     /// execution (invalidated automatically whenever any dynamic address or
     /// `collect_full_logits` mode changes).
@@ -12654,10 +12655,10 @@ impl ShardedRank {
         }
         // +1 start_gate, +3 per barrier (copy + BatchMemOp + reduce_add), +1 argmax.
         whole_step_launches += 1 + 3 * barrier_count + 1;
-        let whole_step_budget = if has_streamed_bank || submission == SubmissionMode::Direct {
-            WholeStepBudget::Unavailable
+        let whole_step_hold = if has_streamed_bank || submission == SubmissionMode::Direct {
+            WholeStepHold::Unavailable
         } else {
-            WholeStepBudget::Unclaimed { launches: whole_step_launches }
+            WholeStepHold::Unclaimed { launches: whole_step_launches }
         };
 
         Ok(Box::new(ShardedRowClassGraphs {
@@ -12690,7 +12691,7 @@ impl ShardedRank {
             prev_bank_buf,
             prev_tape_buf,
             next_bank_buf,
-            whole_step_budget,
+            whole_step_hold,
             compiled_whole_step: None,
             last_used_epoch: 0,
         }))
@@ -18274,7 +18275,7 @@ impl ShardedMeshExecutor {
         for rank in self.ranks.iter_mut() {
             for (&key, g) in &mut rank.graphs {
                 if key.rows == rows {
-                    g.whole_step_budget = WholeStepBudget::Unavailable;
+                    g.whole_step_hold = WholeStepHold::Unavailable;
                     if g.compiled_whole_step.take().is_some() {
                         let _ = recycle_row_class_graphs(g);
                     }
@@ -19938,7 +19939,7 @@ impl ShardedMeshExecutor {
                             None
                         };
 
-                        match seq.compile_whole_step(g.whole_step_budget.claim(&rank.device, r_idx, class_key)) {
+                        match seq.compile_whole_step(g.whole_step_hold.claim(&rank.device, r_idx, class_key)) {
                             Ok(Ok(compiled)) => {
                                 rank.graphs_prepared += 1;
                                 g.compiled_whole_step = Some(CachedWholeStep {
@@ -19949,7 +19950,7 @@ impl ShardedMeshExecutor {
                                 });
                             }
                             Ok(Err(uncompiled_seq)) => {
-                                if let WholeStepBudget::Held(hold) = &g.whole_step_budget {
+                                if let WholeStepHold::Held(hold) = &g.whole_step_hold {
                                     let cap = hold.census();
                                     let debited = hold.debited_census();
                                     let budget = rank.device.graph_budget();
