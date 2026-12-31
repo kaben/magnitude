@@ -3022,7 +3022,9 @@ pub const MAX_RETAINED_ROW_CLASSES: usize = MAX_RETAINED_GENERATION_CLASSES + MA
 /// `DirectGraph` (SELECT + LOGITS variants, including embedded collective /
 /// argmax nodes). An `Option` could not tell a hold not asked for yet from one
 /// that may not be taken: the hold is taken when the first whole step compiles,
-/// so a class that only verifies or prefills in lanes never charges it.
+/// so a class that only verifies or prefills in lanes never charges it. Named
+/// apart from the [`seismic::WholeStepGraphHold`] it wraps, which always holds
+/// its reservation; this may not.
 enum WholeStepHold {
     /// Not asked for yet: the launches one whole step records.
     Unclaimed { launches: u64 },
